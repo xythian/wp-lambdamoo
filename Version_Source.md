@@ -6,6 +6,7 @@
    (for packagers and public server operators)
 4. [About version.fixed and version.lastck](#user-content-about-versionfixed-and-versionlastck)
 5. [Format of version_src.h](#user-content-format-of-version_srch-and-version_makeh)
+6. [Recording the server version in the database](#user-content-recording-the-server-version-in-the-database)
 
 ## Background
 
@@ -227,3 +228,34 @@ If `version_src.h` and `version_make.h` are empty files, it will be as if they (
     #define VERSION_EXT "+?_ad_hoc_??"
     #define VERSION_SOURCE(DEF)  DEF(vcs,"unknown")
 ```
+
+## Recording the server version in the database
+
+A database file names its format version but not the server that wrote
+it.  Following upstream LambdaMOO, the core records that itself, in two
+properties on `#0` that `#0:server_started` sets:
+
+* `$version_saved` is `server_version(1)` for the current run.  It is
+  set once by `$server_started()` and does not change during the run,
+  so a database examined in emergency wizard mode (which runs before
+  `$server_started()`), or by reading the file, shows which server
+  build, with which options and extensions, last wrote it.
+
+* `$version_saved_prev` is `0` unless the previous run's
+  `server_version(1)` differed from this run's, in which case it holds
+  the previous run's value.  The core can tell that the server
+  configuration changed between the last run and this one, and find
+  what changed by comparing the two lists.
+
+The server does not set these; it only supplies `server_version(1)`.
+Create both properties on `#0` (owned by a wizard, readable), then
+start `#0:server_started` with:
+
+    v = server_version(1);
+    $version_saved_prev = equal($version_saved, v) ? 0 | $version_saved;
+    $version_saved = v;
+
+Use `equal()`, not `==`, which compares strings without regard to case.
+Because the `source` group includes the commit id, any rebuild from a
+different commit counts as a change, as does any change to the
+`./configure` arguments or `options.h` settings.
