@@ -168,7 +168,9 @@ exactly one session. There is no multiplexing.
 
 The socket's `0600` mode and a peer-credential check are the only
 authentication: the server accepts a carrier connection only from a process
-with the same effective UID as the server (`SO_PEERCRED`, where available).
+with the same effective UID as the server (`SO_PEERCRED` on Linux,
+`getpeereid()` on macOS and the BSDs; the backend does not build where
+neither exists).
 Anything that can connect can describe any client and resume any session the
 loaded database records, so the socket must be reachable only by trusted
 edges. Session IDs are not credentials.

@@ -170,18 +170,28 @@ set_nonblocking(int fd)
     return flags >= 0 && fcntl(fd, F_SETFL, flags | NONBLOCK_FLAG) >= 0;
 }
 
+/* The edge names the player a session resumes as, so only a process
+ * running as the server's own user may attach.  The socket directory's
+ * permissions are a second guard, not the only one: there is no build
+ * without a way to ask the kernel who the peer is.
+ */
 static int
 peer_is_allowed(int fd)
 {
-#ifdef SO_PEERCRED
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) \
+    || defined(__NetBSD__) || defined(__DragonFly__)
+    uid_t uid;
+    gid_t gid;
+
+    return getpeereid(fd, &uid, &gid) == 0 && uid == geteuid();
+#elif defined(SO_PEERCRED)
     struct ucred credentials;
     socklen_t length = sizeof(credentials);
 
     return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &credentials, &length) == 0
         && credentials.uid == geteuid();
 #else
-    (void) fd;
-    return 1;
+#error "The session network backend needs SO_PEERCRED or getpeereid()"
 #endif
 }
 
@@ -483,8 +493,16 @@ consume_input(session_handle *h, const unsigned char *buffer, size_t count)
     if (h->excess_utf_count) {
         int needed = clearance_utf(h->excess_utf[0]);
         int available = needed - h->excess_utf_count;
-        int take = count < (size_t) available ? (int) count : available;
+        int take;
 
+        if (available <= 0) {
+            /* Not the start of a sequence this build can finish: drop it
+             * rather than copy past excess_utf.
+             */
+            h->excess_utf_count = 0;
+            goto rest;
+        }
+        take = count < (size_t) available ? (int) count : available;
         memcpy(h->excess_utf + h->excess_utf_count, buffer, (size_t) take);
         h->excess_utf_count += take;
         buffer += take;
@@ -498,6 +516,7 @@ consume_input(session_handle *h, const unsigned char *buffer, size_t count)
         }
     }
 
+  rest:
     if (h->binary) {
         stream_add_moobinary_from_raw_bytes(s, (const char *) buffer, count);
         server_receive_line(h->shandle, reset_stream(s));
@@ -1491,6 +1510,28 @@ network_connection_state(network_handle nh, Var state)
     return network_info_add(state, "partial-input", partial);
 }
 
+/* Whether bytes, saved by network_connection_state(), are the unfinished
+ * start of a character this build reads as more than one byte: a lead byte,
+ * then continuation bytes, fewer than the character needs.  A dump from a
+ * build that splits characters differently can hold anything else.
+ */
+static int
+partial_utf_is_valid(Var bytes)
+{
+    Num n = bytes.v.list[0].v.num, i;
+    uint8_t lead;
+
+    if (n == 0)
+        return 1;
+    lead = (uint8_t) bytes.v.list[1].v.num;
+    if (lead < 0xc0 || (size_t) n >= clearance_utf(lead))
+        return 0;
+    for (i = 2; i <= n; i++)
+        if (bytes.v.list[i].v.num > 0xbf)
+            return 0;
+    return 1;
+}
+
 void
 network_restore_connection_state(network_handle nh, Var state)
 {
@@ -1512,6 +1553,9 @@ network_restore_connection_state(network_handle nh, Var state)
     reset_stream(h->input);
     stream_add_string(h->input, partial.v.list[1].v.str);
     h->last_input_was_CR = is_true(partial.v.list[2]);
+    h->excess_utf_count = 0;
+    if (!partial_utf_is_valid(bytes))
+        return;
     h->excess_utf_count = (int) bytes.v.list[0].v.num;
     for (i = 0; i < h->excess_utf_count; i++)
         h->excess_utf[i] = (unsigned char) bytes.v.list[i + 1].v.num;
