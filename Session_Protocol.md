@@ -39,12 +39,16 @@ edge that owns it.
 ```sh
 ./configure --enable-net=session,poll,outoff,require
 make
-./moo [options] input.db output.db [+O|-O] [-t tls-port] [session-socket-path]
+./moo [options] input.db output.db [+O|-O] [-t tls-port] [-u edge-user] [session-socket-path]
 ```
 
 The optional last argument is the path of the Unix socket the server listens
 on. It defaults to `DEFAULT_CONNECT_FILE` in `options.h`. The server removes
 any existing file at that path, binds the socket, and sets its mode to `0600`.
+`-u edge-user` lets an edge that runs as another user attach: the server
+gives the socket to that user's primary group with mode `0660` (so the
+server's own user must be in that group, or it doesn't start) and accepts
+carriers from that user as well as its own.
 `outoff` compiles in outbound connections, disabled unless the server is
 started with `+O`; `out` enables them unless it is started with `-O`, and
 leaving both out removes `open_network_connection()`, as with the TCP backend.
@@ -166,9 +170,10 @@ outbound connections to make. The edge reopens it whenever it ends.
 Each attachment is one connection to the server's Unix socket, carrying
 exactly one session. There is no multiplexing.
 
-The socket's `0600` mode and a peer-credential check are the only
+The socket's mode and a peer-credential check are the only
 authentication: the server accepts a carrier connection only from a process
-with the same effective UID as the server (`SO_PEERCRED` on Linux,
+with the same effective UID as the server, or the edge user `-u` names
+(`SO_PEERCRED` on Linux,
 `getpeereid()` on macOS and the BSDs; the backend does not build where
 neither exists).
 Anything that can connect can describe any client and resume any session the
