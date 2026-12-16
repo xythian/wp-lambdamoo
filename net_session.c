@@ -36,7 +36,9 @@
 #include "session_protocol.c"
 
 #include <errno.h>
+#include <grp.h>
 #include <poll.h>
+#include <pwd.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -152,6 +154,9 @@ static connect_request *requests;
 static uint32_t last_request_id;
 static uint32_t listeners_serial;	/* of the last LISTENERS sent */
 static uint16_t tls_port;	/* -t: the edge's TLS port for #0 */
+static int have_edge_user;	/* -u: an edge runs as another user */
+static uid_t edge_uid;
+static gid_t edge_gid;
 #ifdef OUTBOUND_NETWORK
 static int outbound_enabled = OUTBOUND_NETWORK;
 #endif
@@ -171,7 +176,7 @@ set_nonblocking(int fd)
 }
 
 /* The edge names the player a session resumes as, so only a process
- * running as the server's own user may attach.  The socket directory's
+ * running as the server's own user, or as the edge user -u names, may attach.  The socket directory's
  * permissions are a second guard, not the only one: there is no build
  * without a way to ask the kernel who the peer is.
  */
@@ -183,16 +188,20 @@ peer_is_allowed(int fd)
     uid_t uid;
     gid_t gid;
 
-    return getpeereid(fd, &uid, &gid) == 0 && uid == geteuid();
+    if (getpeereid(fd, &uid, &gid) != 0)
+        return 0;
 #elif defined(SO_PEERCRED)
     struct ucred credentials;
     socklen_t length = sizeof(credentials);
+    uid_t uid;
 
-    return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &credentials, &length) == 0
-        && credentials.uid == geteuid();
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &credentials, &length) != 0)
+        return 0;
+    uid = credentials.uid;
 #else
 #error "The session network backend needs SO_PEERCRED or getpeereid()"
 #endif
+    return uid == geteuid() || (have_edge_user && uid == edge_uid);
 }
 
 static int
@@ -1036,7 +1045,7 @@ network_protocol_name(void)
 const char *
 network_usage_string(void)
 {
-    return "[+O|-O] [-t tls-port] [session-unix-socket]";
+    return "[+O|-O] [-t tls-port] [-u edge-user] [session-unix-socket]";
 }
 
 int
@@ -1057,6 +1066,22 @@ network_initialize(int argc, char **argv, Var *desc)
                 return 0;
             tls_port = (uint16_t) port;
             oklog("CMDLINE: Edge TLS port = %lu\n", port);
+            argc--, argv++;
+        } else if (!strcmp(argv[0], "-u")) {
+            struct passwd *pw;
+
+            if (argc < 2)
+                return 0;
+            pw = getpwnam(argv[1]);
+            if (!pw) {
+                errlog("CMDLINE: No user %s for -u\n", argv[1]);
+                return 0;
+            }
+            have_edge_user = 1;
+            edge_uid = pw->pw_uid;
+            edge_gid = pw->pw_gid;
+            oklog("CMDLINE: Edge user = %s (uid %lu, gid %lu)\n", argv[1],
+                  (unsigned long) edge_uid, (unsigned long) edge_gid);
             argc--, argv++;
         } else if ((argv[0][0] == '+' || argv[0][0] == '-')
             && argv[0][1] == 'O' && argv[0][2] == '\0') {
@@ -1163,6 +1188,23 @@ network_set_listener_tls(network_listener nl, const char *certificate,
     return 1;
 }
 
+/* The socket is the server's user's alone, unless -u names an edge user:
+ * then that user's primary group may connect too, which needs the server's
+ * user to be in that group, and peer_is_allowed() still admits only the two
+ * users.
+ */
+static int
+set_socket_access(const char *path)
+{
+    if (!have_edge_user)
+        return chmod(path, 0600) == 0;
+    if (chown(path, (uid_t) -1, edge_gid) < 0) {
+        log_perror("Giving the session socket to the edge user's group");
+        return 0;
+    }
+    return chmod(path, 0660) == 0;
+}
+
 enum error
 network_make_listener(server_listener sl, Var desc, network_listener *nl,
                       Var *canon, const char **name)
@@ -1185,7 +1227,7 @@ network_make_listener(server_listener sl, Var desc, network_listener *nl,
     memcpy(address.sun_path, desc.v.str, strlen(desc.v.str) + 1);
     unlink(desc.v.str);
     if (bind(fd, (struct sockaddr *) &address, sizeof(address)) < 0
-        || chmod(desc.v.str, 0600) < 0 || !set_nonblocking(fd)) {
+        || !set_socket_access(desc.v.str) || !set_nonblocking(fd)) {
         close(fd);
         return E_QUOTA;
     }
