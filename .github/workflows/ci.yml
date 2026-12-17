@@ -102,7 +102,21 @@ jobs:
         fi
         echo "server_version=${server_version}" >> "$GITHUB_OUTPUT"
 
-    - name: Package binary
+    - name: Check the session build's server_version()
+      env:
+        SERVER_VERSION: ${{ steps.version.outputs.server_version }}
+      run: |
+        db=$(mktemp -d)
+        cp wp-lambdamoo/Minimal.db "$db/in.db"
+        # Emergency mode reads stdin, so the session build needs no edge here
+        session_version=$(printf ';server_version()\nquit\n' \
+          | dist-session/moo -e "$db/in.db" "$db/out.db" 2>/dev/null \
+          | sed -n 's/^.*=> "\(.*\)"$/\1/p')
+        echo "session build server_version() = ${session_version}"
+        [ "${session_version}" = "${SERVER_VERSION}" ] \
+          || { echo "::error::the session build reports '${session_version}', the TCP build '${SERVER_VERSION}'"; exit 1; }
+
+    - name: Package binaries
       id: package
       env:
         SERVER_VERSION: ${{ steps.version.outputs.server_version }}
@@ -112,26 +126,42 @@ jobs:
         else
           version="waterpoint-$(git -C wp-lambdamoo rev-parse --short HEAD)"
         fi
+        # The TCP build keeps the wp-N asset name; the session build names
+        # its backend, as staging's wps-N releases do
+        package() {
+          local dir="$1" dist="$2" backend="$3" config="$4"
+          mkdir -p "package/${dir}"
+          cp "${dist}/moo" wp-lambdamoo/Minimal.db "package/${dir}/"
+          {
+            echo "wp-lambdamoo ${version} (${backend} backend) for ${PLATFORM}"
+            echo "server_version(): ${SERVER_VERSION}"
+            echo "commit:     $(git -C wp-lambdamoo rev-parse HEAD)"
+            echo "describe:   $(git -C wp-lambdamoo describe --tags --match 'v[0-9]*')"
+            echo "config:     lmt build config '${config}' (lambdamoo-tests $(git -C lambdamoo-tests rev-parse --short HEAD))"
+            echo "built on:   $(. /etc/os-release && echo "$PRETTY_NAME"), $(gcc --version | head -1)"
+            echo "runtime:    apt-get install libpcre2-8-0 libexpat1 libunistring5 libcrypt1"
+          } > "package/${dir}/BUILDINFO"
+          tar -C package -czf "${dir}.tar.gz" "${dir}"
+        }
         name="moo-${version}-${PLATFORM}"
-        mkdir -p "package/${name}"
-        cp dist/moo wp-lambdamoo/Minimal.db "package/${name}/"
-        {
-          echo "wp-lambdamoo ${version} for ${PLATFORM}"
-          echo "server_version(): ${SERVER_VERSION}"
-          echo "commit:     $(git -C wp-lambdamoo rev-parse HEAD)"
-          echo "describe:   $(git -C wp-lambdamoo describe --tags --match 'v[0-9]*')"
-          echo "config:     lmt build config 'waterpoint' (lambdamoo-tests $(git -C lambdamoo-tests rev-parse --short HEAD))"
-          echo "built on:   $(. /etc/os-release && echo "$PRETTY_NAME"), $(gcc --version | head -1)"
-          echo "runtime:    apt-get install libpcre2-8-0 libexpat1 libunistring5 libcrypt1"
-        } > "package/${name}/BUILDINFO"
-        tar -C package -czf "${name}.tar.gz" "${name}"
+        session="moo-${version}-session-${PLATFORM}"
+        package "${name}" dist tcp waterpoint
+        package "${session}" dist-session session waterpoint_session
         echo "name=${name}" >> "$GITHUB_OUTPUT"
+        echo "session=${session}" >> "$GITHUB_OUTPUT"
 
     - name: Upload binary
       uses: actions/upload-artifact@v4
       with:
         name: ${{ steps.package.outputs.name }}
         path: ${{ steps.package.outputs.name }}.tar.gz
+        if-no-files-found: error
+
+    - name: Upload session binary
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ steps.package.outputs.session }}
+        path: ${{ steps.package.outputs.session }}.tar.gz
         if-no-files-found: error
 
   # The other supported configs, so a change can't quietly break a build
@@ -196,7 +226,7 @@ jobs:
       contents: write
 
     steps:
-    - name: Download binary
+    - name: Download binaries
       uses: actions/download-artifact@v4
       with:
         pattern: moo-${{ github.ref_name }}-*
